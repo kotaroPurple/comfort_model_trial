@@ -160,8 +160,8 @@ def fetch_noaa_state_monthly_tavg(
 ) -> Path:
     """Fetch NOAA monthly average temperature by state for a given year.
 
-    This uses the NOAA NCEI Climate-at-a-Glance state time-series endpoint.
-    It queries each state and month separately, then concatenates.
+    This uses NOAA NCEI Climate-at-a-Glance state time-series endpoint.
+    It queries each state once for YYYY01-YYYY12 range and unpivots by month.
 
     Args:
         state_fips_values: State FIPS codes as integers.
@@ -173,43 +173,44 @@ def fetch_noaa_state_monthly_tavg(
     """
 
     records: list[dict[str, float | int]] = []
+    failure_count = 0
     for state_fips in sorted(set(state_fips_values)):
         state_code = f"{int(state_fips):02d}"
-        for month in range(1, 13):
-            url = (
-                "https://www.ncei.noaa.gov/access/monitoring/climate-at-a-glance/"
-                f"statewide/time-series/{state_code}/tavg/1/{month}/{year}-{year}.csv"
-            )
-            try:
-                response = requests.get(url, timeout=30)
-                response.raise_for_status()
-                table = pd.read_csv(BytesIO(response.content))
-            except Exception as exc:  # pragma: no cover - network variability
-                LOGGER.warning(
-                    "NOAA fetch failed for state=%s month=%s: %s",
-                    state_code,
-                    month,
-                    exc,
-                )
-                continue
+        url = (
+            "https://www.ncei.noaa.gov/access/monitoring/climate-at-a-glance/"
+            f"statewide/time-series/{state_code}/tavg/{year}01/{year}12.csv"
+        )
+        try:
+            response = requests.get(url, timeout=30)
+            response.raise_for_status()
+            table = pd.read_csv(BytesIO(response.content))
+        except Exception as exc:  # pragma: no cover - network variability
+            failure_count += 1
+            LOGGER.warning("NOAA fetch failed for state=%s: %s", state_code, exc)
+            if failure_count >= 5 and not records:
+                raise RuntimeError(
+                    "NOAA endpoint unavailable in this environment. "
+                    "Provide data/raw/noaa/state_tavg_monthly_<year>.csv manually."
+                ) from exc
+            continue
 
-            if "Date" not in table.columns or "Value" not in table.columns:
-                continue
+        if "Date" not in table.columns or "Value" not in table.columns:
+            continue
 
-            table = table.copy()
-            table["Date"] = table["Date"].astype(str)
-            table["year"] = table["Date"].str[:4].astype(int)
-            table["month"] = table["Date"].str[4:6].astype(int)
-            table = table.loc[table["year"] == year]
-            if table.empty:
-                continue
+        table = table.copy()
+        table["Date"] = table["Date"].astype(str)
+        table["year"] = pd.to_numeric(table["Date"].str[:4], errors="coerce")
+        table["month"] = pd.to_numeric(table["Date"].str[4:6], errors="coerce")
+        table["Value"] = pd.to_numeric(table["Value"], errors="coerce")
+        table = table.loc[(table["year"] == year) & table["month"].between(1, 12)]
 
-            value_f = float(table.iloc[0]["Value"])
+        for row in table.itertuples(index=False):
+            value_f = float(row.Value)
             records.append(
                 {
                     "state_fips": int(state_fips),
                     "year": int(year),
-                    "month": int(month),
+                    "month": int(row.month),
                     "temp_mean_f": value_f,
                     "temp_mean_c": (value_f - 32.0) * (5.0 / 9.0),
                 }
@@ -446,14 +447,14 @@ def load_noaa_state_monthly(path: Path) -> pd.DataFrame:
 
 def build_state_month_panel(
     brfss_individual: pd.DataFrame,
-    noaa_monthly: pd.DataFrame,
+    noaa_monthly: pd.DataFrame | None,
     epa_monthly: pd.DataFrame,
 ) -> pd.DataFrame:
     """Build joined state-month panel for modeling.
 
     Args:
         brfss_individual: Prepared BRFSS individual table.
-        noaa_monthly: NOAA state-month temperature table.
+        noaa_monthly: NOAA state-month temperature table or None.
         epa_monthly: EPA state-month PM2.5 table.
 
     Returns:
@@ -461,18 +462,15 @@ def build_state_month_panel(
     """
 
     panel = aggregate_state_month(brfss_individual)
-    panel = panel.merge(noaa_monthly, on=["state_fips", "year", "month"], how="left")
+    if noaa_monthly is not None:
+        panel = panel.merge(noaa_monthly, on=["state_fips", "year", "month"], how="left")
+    else:
+        panel["temp_mean_c"] = np.nan
     panel = panel.merge(epa_monthly, on=["state_fips", "year", "month"], how="left")
-    panel = panel.dropna(
-        subset=[
-            "poor_fair_rate",
-            "age_mean",
-            "male_rate",
-            "bmi_mean",
-            "temp_mean_c",
-            "pm25_mean",
-        ]
-    ).reset_index(drop=True)
+    required = ["poor_fair_rate", "age_mean", "male_rate", "bmi_mean", "pm25_mean"]
+    if noaa_monthly is not None:
+        required.append("temp_mean_c")
+    panel = panel.dropna(subset=required).reset_index(drop=True)
     return panel
 
 
@@ -486,11 +484,13 @@ def fit_mixed_effects(panel: pd.DataFrame):
         MixedLMResults: Fitted model result.
     """
 
-    model = smf.mixedlm(
-        "poor_fair_rate ~ temp_mean_c + pm25_mean + age_mean + male_rate + bmi_mean",
-        data=panel,
-        groups=panel["state_fips"],
+    has_temp = panel["temp_mean_c"].notna().any()
+    formula = (
+        "poor_fair_rate ~ temp_mean_c + pm25_mean + age_mean + male_rate + bmi_mean"
+        if has_temp
+        else "poor_fair_rate ~ pm25_mean + age_mean + male_rate + bmi_mean"
     )
+    model = smf.mixedlm(formula, data=panel, groups=panel["state_fips"])
     return model.fit(reml=False, method="lbfgs")
 
 
@@ -505,18 +505,20 @@ def fit_fixed_effect_logit(brfss_individual: pd.DataFrame, panel: pd.DataFrame):
         BinaryResultsWrapper: Fitted logistic model.
     """
 
-    exposure = panel[
-        ["state_fips", "year", "month", "temp_mean_c", "pm25_mean"]
-    ].drop_duplicates()
-    merged = brfss_individual.merge(
-        exposure, on=["state_fips", "year", "month"], how="inner"
-    )
-    merged = merged.dropna(
-        subset=["srh_poor_fair", "age_years", "male", "bmi", "temp_mean_c", "pm25_mean"]
-    )
+    exposure = panel[["state_fips", "year", "month", "temp_mean_c", "pm25_mean"]].drop_duplicates()
+    merged = brfss_individual.merge(exposure, on=["state_fips", "year", "month"], how="inner")
+    has_temp = merged["temp_mean_c"].notna().any()
+    required = ["srh_poor_fair", "age_years", "male", "bmi", "pm25_mean"]
+    if has_temp:
+        required.append("temp_mean_c")
+    merged = merged.dropna(subset=required)
     if merged.empty:
         raise RuntimeError("No rows available for logistic model after merges.")
-    formula = "srh_poor_fair ~ temp_mean_c + pm25_mean + age_years + male + bmi"
+    formula = (
+        "srh_poor_fair ~ temp_mean_c + pm25_mean + age_years + male + bmi"
+        if has_temp
+        else "srh_poor_fair ~ pm25_mean + age_years + male + bmi"
+    )
     return smf.logit(formula=formula, data=merged).fit(disp=False)
 
 
@@ -546,19 +548,25 @@ def run_pipeline(
     brfss_raw = load_brfss_raw(paths.brfss_xpt)
     brfss_individual = prepare_brfss_individual(brfss_raw)
 
-    if not paths.noaa_state_monthly_csv.exists():
-        if not allow_download:
-            raise FileNotFoundError(
-                f"Missing NOAA file: {paths.noaa_state_monthly_csv}. "
-                "Set allow_download=True or provide CSV manually."
+    noaa_monthly: pd.DataFrame | None = None
+    if paths.noaa_state_monthly_csv.exists():
+        noaa_monthly = load_noaa_state_monthly(paths.noaa_state_monthly_csv)
+    elif allow_download:
+        try:
+            fetch_noaa_state_monthly_tavg(
+                state_fips_values=brfss_individual["state_fips"].unique().tolist(),
+                year=config.year,
+                out_csv=paths.noaa_state_monthly_csv,
             )
-        fetch_noaa_state_monthly_tavg(
-            state_fips_values=brfss_individual["state_fips"].unique().tolist(),
-            year=config.year,
-            out_csv=paths.noaa_state_monthly_csv,
+            noaa_monthly = load_noaa_state_monthly(paths.noaa_state_monthly_csv)
+        except Exception as exc:
+            LOGGER.warning("NOAA fetch unavailable, continue without temp_mean_c: %s", exc)
+    else:
+        LOGGER.warning(
+            "NOAA file not provided (%s), continue without temp_mean_c.",
+            paths.noaa_state_monthly_csv,
         )
 
-    noaa_monthly = load_noaa_state_monthly(paths.noaa_state_monthly_csv)
     epa_monthly = load_epa_monthly_pm25(paths.epa_pm25_csv)
     panel = build_state_month_panel(brfss_individual, noaa_monthly, epa_monthly)
 
