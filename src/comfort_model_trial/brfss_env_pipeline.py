@@ -463,7 +463,9 @@ def build_state_month_panel(
 
     panel = aggregate_state_month(brfss_individual)
     if noaa_monthly is not None:
-        panel = panel.merge(noaa_monthly, on=["state_fips", "year", "month"], how="left")
+        panel = panel.merge(
+            noaa_monthly, on=["state_fips", "year", "month"], how="left"
+        )
     else:
         panel["temp_mean_c"] = np.nan
     panel = panel.merge(epa_monthly, on=["state_fips", "year", "month"], how="left")
@@ -505,8 +507,12 @@ def fit_fixed_effect_logit(brfss_individual: pd.DataFrame, panel: pd.DataFrame):
         BinaryResultsWrapper: Fitted logistic model.
     """
 
-    exposure = panel[["state_fips", "year", "month", "temp_mean_c", "pm25_mean"]].drop_duplicates()
-    merged = brfss_individual.merge(exposure, on=["state_fips", "year", "month"], how="inner")
+    exposure = panel[
+        ["state_fips", "year", "month", "temp_mean_c", "pm25_mean"]
+    ].drop_duplicates()
+    merged = brfss_individual.merge(
+        exposure, on=["state_fips", "year", "month"], how="inner"
+    )
     has_temp = merged["temp_mean_c"].notna().any()
     required = ["srh_poor_fair", "age_years", "male", "bmi", "pm25_mean"]
     if has_temp:
@@ -560,7 +566,9 @@ def run_pipeline(
             )
             noaa_monthly = load_noaa_state_monthly(paths.noaa_state_monthly_csv)
         except Exception as exc:
-            LOGGER.warning("NOAA fetch unavailable, continue without temp_mean_c: %s", exc)
+            LOGGER.warning(
+                "NOAA fetch unavailable, continue without temp_mean_c: %s", exc
+            )
     else:
         LOGGER.warning(
             "NOAA file not provided (%s), continue without temp_mean_c.",
