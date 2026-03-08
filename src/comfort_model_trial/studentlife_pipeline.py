@@ -7,6 +7,7 @@ from pathlib import Path
 import json
 import logging
 import re
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -315,28 +316,86 @@ def _feature_columns(window_table: pd.DataFrame) -> list[str]:
     return cols
 
 
-def fit_models_time_split(
-    window_table: pd.DataFrame,
-) -> tuple[str, pd.DataFrame, pd.DataFrame]:
-    """Fit multiple models on temporal split and pick best MAE."""
+def _safe_std(series: pd.Series) -> pd.Series:
+    out = series.astype(float).copy()
+    out = out.replace(0.0, np.nan)
+    out = out.fillna(1.0)
+    return out
 
-    feature_cols = _feature_columns(window_table)
-    frame = window_table.copy().sort_values("window_end").reset_index(drop=True)
-    split_idx = int(len(frame) * 0.8)
-    if split_idx < 10:
-        raise RuntimeError("Not enough windows for train/test split.")
 
-    train = frame.iloc[:split_idx].copy()
-    test = frame.iloc[split_idx:].copy()
+def _userwise_standardize_features(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    feature_cols: list[str],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Standardize features by user using train-only stats with global fallback."""
+
+    global_mean = train[feature_cols].mean().astype(float)
+    global_std = _safe_std(train[feature_cols].std(ddof=0))
+
+    per_user_mean = (
+        train.groupby("user_id", as_index=False)[feature_cols]
+        .mean()
+        .rename(columns={c: f"{c}__u_mean" for c in feature_cols})
+    )
+    per_user_std = (
+        train.groupby("user_id", as_index=False)[feature_cols]
+        .std(ddof=0)
+        .rename(columns={c: f"{c}__u_std" for c in feature_cols})
+    )
+    user_stats = per_user_mean.merge(per_user_std, on="user_id", how="inner")
+
+    def _apply(df: pd.DataFrame) -> pd.DataFrame:
+        z = df[["user_id"] + feature_cols].merge(user_stats, on="user_id", how="left")
+        out_cols: dict[str, pd.Series] = {}
+        for col in feature_cols:
+            col_mean = z[f"{col}__u_mean"].fillna(global_mean[col])
+            col_std = _safe_std(z[f"{col}__u_std"]).fillna(global_std[col])
+            out_cols[col] = (z[col].astype(float) - col_mean) / col_std
+        out = pd.DataFrame(out_cols, index=df.index)
+        return out.fillna(0.0)
+
+    return _apply(train), _apply(test)
+
+
+def _userwise_standardize_target(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+) -> tuple[np.ndarray, pd.Series, pd.Series, pd.Series, pd.Series]:
+    """Standardize target by user using train-only stats with global fallback."""
+
+    user_mean = train.groupby("user_id")["label_value"].mean()
+    user_std = _safe_std(train.groupby("user_id")["label_value"].std(ddof=0))
+    global_mean = float(train["label_value"].mean())
+    global_std = float(train["label_value"].std(ddof=0))
+    if not np.isfinite(global_std) or global_std == 0.0:
+        global_std = 1.0
+
+    train_mu = train["user_id"].map(user_mean).fillna(global_mean)
+    train_sd = train["user_id"].map(user_std).fillna(global_std)
+    test_mu = test["user_id"].map(user_mean).fillna(global_mean)
+    test_sd = test["user_id"].map(user_std).fillna(global_std)
+
+    y_train = train["label_value"].to_numpy(dtype=float)
+    y_train_z = (y_train - train_mu.to_numpy(dtype=float)) / train_sd.to_numpy(
+        dtype=float
+    )
+    return y_train_z, train_mu, train_sd, test_mu, test_sd
+
+
+def _fit_prediction_dict(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    feature_cols: list[str],
+) -> dict[str, np.ndarray]:
+    """Train model family and return prediction arrays in original label scale."""
 
     train_means = train[feature_cols].mean()
     x_train = train[feature_cols].fillna(train_means)
     x_test = test[feature_cols].fillna(train_means)
-    y_train = train["label_value"].to_numpy()
-    y_test = test["label_value"].to_numpy()
+    y_train = train["label_value"].to_numpy(dtype=float)
 
     preds: dict[str, np.ndarray] = {}
-
     preds["baseline_prev_label"] = (
         test["label_prev_last"].fillna(train["label_value"].mean()).to_numpy()
     )
@@ -354,8 +413,56 @@ def fit_models_time_split(
         random_state=42,
         n_jobs=-1,
     )
-    rf.fit(x_train, y_train)
-    preds["random_forest"] = rf.predict(x_test)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="`sklearn.utils.parallel.delayed` should be used",
+            category=UserWarning,
+        )
+        rf.fit(x_train, y_train)
+        preds["random_forest"] = rf.predict(x_test)
+
+    x_train_user_z, x_test_user_z = _userwise_standardize_features(
+        train=train, test=test, feature_cols=feature_cols
+    )
+    y_train_user_z, _, _, test_mu, test_sd = _userwise_standardize_target(
+        train=train, test=test
+    )
+    ridge_user = Ridge(alpha=1.0)
+    ridge_user.fit(x_train_user_z.to_numpy(), y_train_user_z)
+    pred_user_z = ridge_user.predict(x_test_user_z.to_numpy())
+    preds["ridge_user_std"] = (
+        pred_user_z * test_sd.to_numpy(dtype=float) + test_mu.to_numpy(dtype=float)
+    )
+
+    y_train_res = y_train - train["label_prev_last"].to_numpy(dtype=float)
+    ridge_res = make_pipeline(
+        StandardScaler(with_mean=True, with_std=True), Ridge(alpha=1.0)
+    )
+    ridge_res.fit(x_train.to_numpy(), y_train_res)
+    pred_res = ridge_res.predict(x_test.to_numpy())
+    preds["ridge_residual"] = pred_res + test["label_prev_last"].to_numpy(dtype=float)
+
+    return preds
+
+
+def fit_models_time_split(
+    window_table: pd.DataFrame,
+) -> tuple[str, pd.DataFrame, pd.DataFrame]:
+    """Fit multiple models on temporal split and pick best MAE."""
+
+    feature_cols = _feature_columns(window_table)
+    frame = window_table.copy().sort_values("window_end").reset_index(drop=True)
+    split_idx = int(len(frame) * 0.8)
+    if split_idx < 10:
+        raise RuntimeError("Not enough windows for train/test split.")
+
+    train = frame.iloc[:split_idx].copy()
+    test = frame.iloc[split_idx:].copy()
+
+    y_train = train["label_value"].to_numpy(dtype=float)
+    y_test = test["label_value"].to_numpy()
+    preds = _fit_prediction_dict(train=train, test=test, feature_cols=feature_cols)
 
     min_y = float(np.nanmin(y_train))
     max_y = float(np.nanmax(y_train))
@@ -411,33 +518,9 @@ def evaluate_leave_one_user_out(window_table: pd.DataFrame) -> pd.DataFrame:
         test = window_table[window_table["user_id"] == test_user].copy()
         if len(train) < 30 or len(test) < 5:
             continue
-
-        train_means = train[feature_cols].mean()
-        x_train = train[feature_cols].fillna(train_means)
-        x_test = test[feature_cols].fillna(train_means)
-        y_train = train["label_value"].to_numpy()
+        y_train = train["label_value"].to_numpy(dtype=float)
         y_test = test["label_value"].to_numpy()
-
-        preds: dict[str, np.ndarray] = {}
-        preds["baseline_prev_label"] = (
-            test["label_prev_last"].fillna(train["label_value"].mean()).to_numpy()
-        )
-
-        ridge = make_pipeline(
-            StandardScaler(with_mean=True, with_std=True), Ridge(alpha=1.0)
-        )
-        ridge.fit(x_train.to_numpy(), y_train)
-        preds["ridge"] = ridge.predict(x_test.to_numpy())
-
-        rf = RandomForestRegressor(
-            n_estimators=300,
-            max_depth=10,
-            min_samples_leaf=3,
-            random_state=42,
-            n_jobs=-1,
-        )
-        rf.fit(x_train, y_train)
-        preds["random_forest"] = rf.predict(x_test)
+        preds = _fit_prediction_dict(train=train, test=test, feature_cols=feature_cols)
 
         min_y = float(np.nanmin(y_train))
         max_y = float(np.nanmax(y_train))
