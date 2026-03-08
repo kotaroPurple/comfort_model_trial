@@ -12,6 +12,7 @@ import warnings
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.cluster import KMeans
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import make_pipeline
@@ -19,6 +20,7 @@ from sklearn.preprocessing import StandardScaler
 
 LOGGER = logging.getLogger(__name__)
 USER_PATTERN = re.compile(r"(u\d{2})", flags=re.IGNORECASE)
+USER_SUFFIX_PATTERN = re.compile(r"_u\d{2}$", flags=re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,7 @@ class StudentLifeConfig:
     target_transform: str = "raw"
     window_days: int = 14
     min_days_per_window: int = 7
+    n_tendency_types: int = 4
 
 
 def _infer_user_from_path(path: Path) -> str | None:
@@ -103,6 +106,11 @@ def _load_table(path: Path) -> pd.DataFrame:
 
 def _is_label_file(path: Path, target: str) -> bool:
     return target in path.name.lower()
+
+
+def _canonical_sensor_stem(path: Path) -> str:
+    stem = path.stem.lower()
+    return USER_SUFFIX_PATTERN.sub("", stem)
 
 
 def _find_numeric_value_column(frame: pd.DataFrame, dt_col: str) -> str | None:
@@ -212,9 +220,10 @@ def build_daily_feature_table(root: Path, target: str) -> pd.DataFrame:
         if tmp.empty:
             continue
 
-        feature_name = f"feature_{path.stem.lower()}"
+        feature_name = f"feature_{_canonical_sensor_stem(path)}"
         daily = tmp.groupby(["user_id", "date"], as_index=False).size()
-        daily = daily.rename(columns={"size": feature_name})
+        daily = daily.rename(columns={"size": "value"})
+        daily["feature_name"] = feature_name
         pieces.append(daily)
 
     if not pieces:
@@ -222,10 +231,18 @@ def build_daily_feature_table(root: Path, target: str) -> pd.DataFrame:
             "No sensor-like feature files were parsed from StudentLife CSVs."
         )
 
-    merged = pieces[0]
-    for piece in pieces[1:]:
-        merged = merged.merge(piece, on=["user_id", "date"], how="outer")
-    merged = merged.fillna(0.0)
+    long_df = pd.concat(pieces, ignore_index=True)
+    merged = (
+        long_df.pivot_table(
+            index=["user_id", "date"],
+            columns="feature_name",
+            values="value",
+            aggfunc="sum",
+            fill_value=0.0,
+        )
+        .reset_index()
+        .rename_axis(None, axis=1)
+    )
     merged["date"] = pd.to_datetime(merged["date"])
     return merged.sort_values(["user_id", "date"]).reset_index(drop=True)
 
@@ -321,6 +338,126 @@ def _safe_std(series: pd.Series) -> pd.Series:
     out = out.replace(0.0, np.nan)
     out = out.fillna(1.0)
     return out
+
+
+def _build_tendency_profile_table(
+    frame: pd.DataFrame, base_feature_cols: list[str]
+) -> pd.DataFrame:
+    """Build user-level tendency profile table from sensor-driven features."""
+
+    tendency_cols = [
+        c
+        for c in base_feature_cols
+        if c.startswith("feature_") and c.endswith(("_mean", "_std", "_trend", "_ma7"))
+    ]
+    if not tendency_cols:
+        tendency_cols = [c for c in base_feature_cols if c.startswith("feature_")]
+    if not tendency_cols:
+        tendency_cols = ["days_in_window", "is_weekend"]
+
+    profile = (
+        frame.groupby("user_id", as_index=False)[tendency_cols]
+        .mean()
+        .sort_values("user_id")
+        .reset_index(drop=True)
+    )
+    profile[tendency_cols] = profile[tendency_cols].fillna(profile[tendency_cols].mean())
+    return profile
+
+
+def _append_tendency_type_features(
+    train: pd.DataFrame,
+    test: pd.DataFrame,
+    base_feature_cols: list[str],
+    n_tendency_types: int,
+) -> tuple[pd.DataFrame, pd.DataFrame, list[str], pd.DataFrame]:
+    """Assign tendency types and append one-hot type features to each split."""
+
+    train_out = train.copy()
+    test_out = test.copy()
+    train_prof = _build_tendency_profile_table(train_out, base_feature_cols)
+    prof_cols = [c for c in train_prof.columns if c != "user_id"]
+    n_clusters = max(1, min(n_tendency_types, len(train_prof)))
+
+    if n_clusters == 1:
+        train_map = {u: 0 for u in train_prof["user_id"].tolist()}
+        test_prof = _build_tendency_profile_table(test_out, base_feature_cols)
+        test_map = {u: 0 for u in test_prof["user_id"].tolist()}
+        type_summary = pd.DataFrame(
+            {
+                "user_id": list(train_map.keys()) + list(test_map.keys()),
+                "tendency_type": [0] * (len(train_map) + len(test_map)),
+            }
+        ).drop_duplicates(subset=["user_id"])
+    else:
+        scaler = StandardScaler(with_mean=True, with_std=True)
+        x_train_prof = scaler.fit_transform(train_prof[prof_cols].to_numpy())
+        km = KMeans(n_clusters=n_clusters, random_state=42, n_init=20)
+        train_labels = km.fit_predict(x_train_prof)
+        train_map = dict(zip(train_prof["user_id"].tolist(), train_labels.tolist()))
+
+        test_prof = _build_tendency_profile_table(test_out, base_feature_cols)
+        x_test_prof = scaler.transform(test_prof[prof_cols].to_numpy())
+        test_labels = km.predict(x_test_prof)
+        test_map = dict(zip(test_prof["user_id"].tolist(), test_labels.tolist()))
+
+        centers = pd.DataFrame(
+            scaler.inverse_transform(km.cluster_centers_), columns=prof_cols
+        )
+        centers["tendency_type"] = np.arange(n_clusters, dtype=int)
+        train_profile_labeled = train_prof.copy()
+        train_profile_labeled["tendency_type"] = train_profile_labeled["user_id"].map(
+            train_map
+        )
+        type_summary = (
+            train_profile_labeled.groupby("tendency_type", as_index=False)
+            .agg(
+                n_train_users=("user_id", "nunique"),
+                n_train_windows=("user_id", lambda s: float(train_out["user_id"].isin(s).sum())),
+            )
+            .merge(centers, on="tendency_type", how="left")
+            .sort_values("tendency_type")
+        )
+
+    train_out["tendency_type"] = train_out["user_id"].map(train_map).fillna(0).astype(int)
+    test_out["tendency_type"] = test_out["user_id"].map(test_map).fillna(0).astype(int)
+    all_types = sorted(set(train_out["tendency_type"].unique()) | set(test_out["tendency_type"].unique()))
+    type_cols: list[str] = []
+    for t in all_types:
+        col = f"type_{int(t)}"
+        train_out[col] = (train_out["tendency_type"] == t).astype(float)
+        test_out[col] = (test_out["tendency_type"] == t).astype(float)
+        type_cols.append(col)
+
+    feature_cols = base_feature_cols + type_cols
+    return train_out, test_out, feature_cols, type_summary
+
+
+def _metrics_by_type(
+    frame: pd.DataFrame,
+    pred_col: str,
+    model_name: str,
+    split_name: str,
+) -> list[dict[str, float | str]]:
+    """Compute type-level metrics for one prediction column."""
+
+    rows: list[dict[str, float | str]] = []
+    for t, grp in frame.groupby("tendency_type"):
+        if grp.empty:
+            continue
+        y = grp["label_value"].to_numpy(dtype=float)
+        p = grp[pred_col].to_numpy(dtype=float)
+        rows.append(
+            {
+                "split": split_name,
+                "model": model_name,
+                "tendency_type": int(t),
+                "n": float(len(grp)),
+                "mae": float(mean_absolute_error(y, p)),
+                "rmse": float(np.sqrt(mean_squared_error(y, p))),
+            }
+        )
+    return rows
 
 
 def _userwise_standardize_features(
@@ -447,11 +584,11 @@ def _fit_prediction_dict(
 
 
 def fit_models_time_split(
-    window_table: pd.DataFrame,
-) -> tuple[str, pd.DataFrame, pd.DataFrame]:
+    window_table: pd.DataFrame, n_tendency_types: int
+) -> tuple[str, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Fit multiple models on temporal split and pick best MAE."""
 
-    feature_cols = _feature_columns(window_table)
+    base_feature_cols = _feature_columns(window_table)
     frame = window_table.copy().sort_values("window_end").reset_index(drop=True)
     split_idx = int(len(frame) * 0.8)
     if split_idx < 10:
@@ -459,6 +596,13 @@ def fit_models_time_split(
 
     train = frame.iloc[:split_idx].copy()
     test = frame.iloc[split_idx:].copy()
+
+    train, test, feature_cols, type_profiles = _append_tendency_type_features(
+        train=train,
+        test=test,
+        base_feature_cols=base_feature_cols,
+        n_tendency_types=n_tendency_types,
+    )
 
     y_train = train["label_value"].to_numpy(dtype=float)
     y_test = test["label_value"].to_numpy()
@@ -470,6 +614,7 @@ def fit_models_time_split(
         test[f"pred_{name}"] = np.clip(arr, min_y, max_y)
 
     metrics_rows: list[dict[str, float | str]] = []
+    type_rows: list[dict[str, float | str]] = []
     for name in preds:
         y_pred = test[f"pred_{name}"].to_numpy()
         mae = float(mean_absolute_error(y_test, y_pred))
@@ -492,15 +637,28 @@ def fit_models_time_split(
                 "direction_acc": direction_acc,
             }
         )
+        type_rows.extend(
+            _metrics_by_type(
+                frame=test,
+                pred_col=f"pred_{name}",
+                model_name=name,
+                split_name="time_split",
+            )
+        )
 
     metrics = pd.DataFrame(metrics_rows).sort_values("mae").reset_index(drop=True)
     best_model = str(metrics.iloc[0]["model"])
     test["pred"] = test[f"pred_{best_model}"]
     test["abs_err"] = (test["label_value"] - test["pred"]).abs()
-    return best_model, test, metrics
+    type_metrics = pd.DataFrame(type_rows).sort_values(
+        ["model", "tendency_type"]
+    ).reset_index(drop=True)
+    return best_model, test, metrics, type_metrics, type_profiles
 
 
-def evaluate_leave_one_user_out(window_table: pd.DataFrame) -> pd.DataFrame:
+def evaluate_leave_one_user_out(
+    window_table: pd.DataFrame, n_tendency_types: int
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Evaluate model family with leave-one-user-out protocol.
 
     Args:
@@ -510,14 +668,22 @@ def evaluate_leave_one_user_out(window_table: pd.DataFrame) -> pd.DataFrame:
         pd.DataFrame: Per-user and model metrics.
     """
 
-    feature_cols = _feature_columns(window_table)
+    base_feature_cols = _feature_columns(window_table)
     rows: list[dict[str, float | str]] = []
+    type_rows: list[dict[str, float | str]] = []
 
     for test_user in sorted(window_table["user_id"].unique()):
         train = window_table[window_table["user_id"] != test_user].copy()
         test = window_table[window_table["user_id"] == test_user].copy()
         if len(train) < 30 or len(test) < 5:
             continue
+        train, test, feature_cols, _ = _append_tendency_type_features(
+            train=train,
+            test=test,
+            base_feature_cols=base_feature_cols,
+            n_tendency_types=n_tendency_types,
+        )
+
         y_train = train["label_value"].to_numpy(dtype=float)
         y_test = test["label_value"].to_numpy()
         preds = _fit_prediction_dict(train=train, test=test, feature_cols=feature_cols)
@@ -548,10 +714,20 @@ def evaluate_leave_one_user_out(window_table: pd.DataFrame) -> pd.DataFrame:
                     "direction_acc": direction_acc,
                 }
             )
+            pred_df = test.copy()
+            pred_df["tmp_pred"] = y_pred
+            type_rows.extend(
+                _metrics_by_type(
+                    frame=pred_df,
+                    pred_col="tmp_pred",
+                    model_name=model_name,
+                    split_name="louo",
+                )
+            )
 
     if not rows:
         raise RuntimeError("LOUO evaluation produced no valid folds.")
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), pd.DataFrame(type_rows)
 
 
 def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
@@ -570,8 +746,12 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         window_days=config.window_days,
         min_days_per_window=config.min_days_per_window,
     )
-    best_model, pred, metrics = fit_models_time_split(window_table)
-    louo = evaluate_leave_one_user_out(window_table)
+    best_model, pred, metrics, metrics_by_type_time, type_profiles = fit_models_time_split(
+        window_table, n_tendency_types=config.n_tendency_types
+    )
+    louo, metrics_by_type_louo = evaluate_leave_one_user_out(
+        window_table, n_tendency_types=config.n_tendency_types
+    )
 
     suffix = f"{config.target}_{config.target_transform}"
     label_path = config.output_dir / f"studentlife_daily_label_{suffix}.csv"
@@ -581,6 +761,10 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
     model_path = config.output_dir / f"studentlife_model_summary_{suffix}.txt"
     metrics_path = config.output_dir / f"studentlife_model_metrics_{suffix}.csv"
     louo_path = config.output_dir / f"studentlife_model_metrics_louo_{suffix}.csv"
+    metrics_by_type_path = (
+        config.output_dir / f"studentlife_model_metrics_by_type_{suffix}.csv"
+    )
+    type_profile_path = config.output_dir / f"studentlife_type_profiles_{suffix}.csv"
 
     daily_labels.to_csv(label_path, index=False)
     daily_features.to_csv(feature_path, index=False)
@@ -588,6 +772,10 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
     pred.to_csv(pred_path, index=False)
     metrics.to_csv(metrics_path, index=False)
     louo.to_csv(louo_path, index=False)
+    pd.concat([metrics_by_type_time, metrics_by_type_louo], ignore_index=True).to_csv(
+        metrics_by_type_path, index=False
+    )
+    type_profiles.to_csv(type_profile_path, index=False)
 
     louo_summary = (
         louo.groupby("model", as_index=False)
@@ -613,6 +801,7 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         f"best_rmse={float(metrics.iloc[0]['rmse']):.4f}\n"
         f"best_r2={float(metrics.iloc[0]['r2']):.4f}\n"
         f"best_direction_acc={float(metrics.iloc[0]['direction_acc']):.4f}\n"
+        f"n_tendency_types={config.n_tendency_types}\n"
         "\n[LOUO mean metrics]\n"
         + louo_summary.to_string(index=False)
         + "\n"
@@ -636,4 +825,6 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         "summary": model_path,
         "metrics": metrics_path,
         "metrics_louo": louo_path,
+        "metrics_by_type": metrics_by_type_path,
+        "type_profiles": type_profile_path,
     }
