@@ -6,9 +6,11 @@ from dataclasses import dataclass
 from pathlib import Path
 import logging
 import re
+import json
 
+import numpy as np
 import pandas as pd
-import statsmodels.api as sm
+from sklearn.linear_model import Ridge
 
 LOGGER = logging.getLogger(__name__)
 
@@ -70,11 +72,25 @@ def _to_datetime(series: pd.Series) -> pd.Series:
             return pd.to_datetime(as_num, unit="ms", errors="coerce")
         if median > 1e9:
             return pd.to_datetime(as_num, unit="s", errors="coerce")
-    return pd.to_datetime(series, errors="coerce")
+    return pd.to_datetime(series, errors="coerce", format="mixed")
 
 
-def _find_csvs(root: Path) -> list[Path]:
-    return sorted(root.rglob("*.csv"))
+def _find_data_files(root: Path) -> list[Path]:
+    csv_files = list(root.rglob("*.csv"))
+    json_files = list(root.rglob("*.json"))
+    return sorted(csv_files + json_files)
+
+
+def _load_table(path: Path) -> pd.DataFrame:
+    if path.suffix.lower() == ".csv":
+        return pd.read_csv(path)
+    if path.suffix.lower() == ".json":
+        obj = json.loads(path.read_text())
+        if isinstance(obj, list):
+            return pd.DataFrame(obj)
+        if isinstance(obj, dict):
+            return pd.DataFrame([obj])
+    raise ValueError(f"Unsupported file format: {path}")
 
 
 def _is_label_file(path: Path, target: str) -> bool:
@@ -86,6 +102,8 @@ def _find_numeric_value_column(frame: pd.DataFrame, dt_col: str) -> str | None:
     candidate_cols = []
     for col in frame.columns:
         if col == dt_col:
+            continue
+        if any(k in col.lower() for k in ["location", "lat", "lng", "lon", "null"]):
             continue
         numeric = pd.to_numeric(frame[col], errors="coerce")
         if numeric.notna().mean() > 0.5:
@@ -108,14 +126,14 @@ def build_daily_label_table(root: Path, target: str) -> pd.DataFrame:
     """
 
     rows: list[pd.DataFrame] = []
-    for path in _find_csvs(root):
+    for path in _find_data_files(root):
         if not _is_label_file(path, target=target):
             continue
         user_id = _infer_user_from_path(path)
         if user_id is None:
             continue
         try:
-            frame = pd.read_csv(path)
+            frame = _load_table(path)
         except Exception:
             continue
         if frame.empty:
@@ -160,7 +178,9 @@ def build_daily_feature_table(root: Path, target: str) -> pd.DataFrame:
     """
 
     pieces: list[pd.DataFrame] = []
-    for path in _find_csvs(root):
+    for path in _find_data_files(root):
+        if path.suffix.lower() != ".csv":
+            continue
         if _is_label_file(path, target=target):
             continue
         user_id = _infer_user_from_path(path)
@@ -253,16 +273,19 @@ def build_window_table(
     return out.sort_values(["user_id", "window_end"]).reset_index(drop=True)
 
 
-def fit_ols_time_split(
+def fit_ridge_time_split(
     window_table: pd.DataFrame,
-) -> tuple[sm.regression.linear_model.RegressionResultsWrapper, pd.DataFrame]:
-    """Fit OLS with temporal split and return predictions.
+) -> tuple[Ridge, pd.DataFrame, dict[str, float]]:
+    """Fit Ridge with temporal split and return predictions.
 
     Args:
         window_table: Window-level feature table.
 
     Returns:
-        tuple: Fitted model and prediction table.
+        tuple:
+            - Fitted Ridge model
+            - Prediction DataFrame
+            - Metrics dict
     """
 
     feature_cols = [
@@ -279,14 +302,20 @@ def fit_ols_time_split(
     train = frame.iloc[:split_idx].copy()
     test = frame.iloc[split_idx:].copy()
 
-    x_train = sm.add_constant(train[feature_cols], has_constant="add")
-    y_train = train["label_value"]
-    model = sm.OLS(y_train, x_train).fit()
+    x_train = train[feature_cols].to_numpy()
+    y_train = train["label_value"].to_numpy()
+    x_test = test[feature_cols].to_numpy()
 
-    x_test = sm.add_constant(test[feature_cols], has_constant="add")
+    model = Ridge(alpha=1.0, random_state=42)
+    model.fit(x_train, y_train)
     test["pred"] = model.predict(x_test)
+    min_y = float(np.nanmin(train["label_value"]))
+    max_y = float(np.nanmax(train["label_value"]))
+    test["pred"] = test["pred"].clip(lower=min_y, upper=max_y)
     test["abs_err"] = (test["label_value"] - test["pred"]).abs()
-    return model, test
+    rmse = float(np.sqrt(((test["label_value"] - test["pred"]) ** 2).mean()))
+    mae = float(test["abs_err"].mean())
+    return model, test, {"mae": mae, "rmse": rmse, "n_test": float(len(test))}
 
 
 def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
@@ -309,26 +338,36 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         window_days=config.window_days,
         min_days_per_window=config.min_days_per_window,
     )
-    model, pred = fit_ols_time_split(window_table)
+    model, pred, metrics = fit_ridge_time_split(window_table)
 
     label_path = config.output_dir / f"studentlife_daily_label_{config.target}.csv"
     feature_path = config.output_dir / f"studentlife_daily_features_{config.target}.csv"
     window_path = config.output_dir / f"studentlife_window_table_{config.target}.csv"
     pred_path = config.output_dir / f"studentlife_predictions_{config.target}.csv"
-    model_path = config.output_dir / f"studentlife_ols_summary_{config.target}.txt"
+    model_path = config.output_dir / f"studentlife_ridge_summary_{config.target}.txt"
 
     daily_labels.to_csv(label_path, index=False)
     daily_features.to_csv(feature_path, index=False)
     window_table.to_csv(window_path, index=False)
     pred.to_csv(pred_path, index=False)
-    model_path.write_text(model.summary().as_text())
+    summary = (
+        "StudentLife Ridge model\n"
+        f"target={config.target}\n"
+        f"window_days={config.window_days}\n"
+        f"min_days_per_window={config.min_days_per_window}\n"
+        f"n_windows={len(window_table)}\n"
+        f"n_test={int(metrics['n_test'])}\n"
+        f"test_mae={metrics['mae']:.4f}\n"
+        f"test_rmse={metrics['rmse']:.4f}\n"
+    )
+    model_path.write_text(summary)
 
     LOGGER.info(
         "studentlife_done target=%s users=%s windows=%s test_mae=%.4f",
         config.target,
         window_table["user_id"].nunique(),
         len(window_table),
-        pred["abs_err"].mean(),
+        metrics["mae"],
     )
     return {
         "daily_label": label_path,

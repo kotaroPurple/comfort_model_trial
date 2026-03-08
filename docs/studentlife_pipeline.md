@@ -35,7 +35,7 @@ uv run python scripts/run_studentlife_pipeline.py --target stress --window-days 
 - `data/external/studentlife/studentlife_daily_features_<target>.csv`
 - `data/external/studentlife/studentlife_window_table_<target>.csv`
 - `data/external/studentlife/studentlife_predictions_<target>.csv`
-- `data/external/studentlife/studentlife_ols_summary_<target>.txt`
+- `data/external/studentlife/studentlife_ridge_summary_<target>.txt`
 
 ## Visualization
 
@@ -49,4 +49,3 @@ Generated figures:
 - `data/external/studentlife/figures/studentlife_error_hist_<target>.png`
 - `data/external/studentlife/figures/studentlife_timeseries_<target>.png`
 - `data/external/studentlife/figures/studentlife_dashboard_<target>.png`
-
