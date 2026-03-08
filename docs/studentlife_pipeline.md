@@ -7,11 +7,11 @@ using rolling 14-day (or 21-day) windows.
 
 ## Data Placement
 
-Place extracted StudentLife CSV files under:
+Place extracted StudentLife files under:
 
 - `data/raw/studentlife/`
 
-The loader scans all `*.csv` recursively and infers:
+The loader scans `*.csv` and `*.json` recursively and infers:
 
 - user id from path pattern like `u00`, `u14`, ...
 - label files by filename containing `stress` or `mood`
@@ -35,7 +35,8 @@ uv run python scripts/run_studentlife_pipeline.py --target stress --window-days 
 - `data/external/studentlife/studentlife_daily_features_<target>.csv`
 - `data/external/studentlife/studentlife_window_table_<target>.csv`
 - `data/external/studentlife/studentlife_predictions_<target>.csv`
-- `data/external/studentlife/studentlife_ridge_summary_<target>.txt`
+- `data/external/studentlife/studentlife_model_summary_<target>.txt`
+- `data/external/studentlife/studentlife_model_metrics_<target>.csv`
 
 ## Visualization
 

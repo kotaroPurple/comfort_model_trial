@@ -10,7 +10,11 @@ import json
 
 import numpy as np
 import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import Ridge
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 LOGGER = logging.getLogger(__name__)
 
@@ -251,17 +255,27 @@ def build_window_table(
             win = group[(group["date"] >= start_date) & (group["date"] <= end_date)]
             if len(win) < min_days_per_window:
                 continue
+            prev = win[win["date"] < end_date]
             row: dict[str, float | str | pd.Timestamp] = {
                 "user_id": user_id,
                 "window_end": end_date,
                 "days_in_window": float(len(win)),
                 "label_value": float(group.loc[i, "label_value"]),
-                "label_window_mean": float(win["label_value"].mean()),
-                "label_window_std": float(win["label_value"].std(ddof=0)),
+                "day_of_week": float(end_date.dayofweek),
+                "is_weekend": float(end_date.dayofweek >= 5),
             }
+            if not prev.empty:
+                row["label_prev_mean"] = float(prev["label_value"].mean())
+                row["label_prev_std"] = float(prev["label_value"].std(ddof=0))
+                row["label_prev_last"] = float(prev["label_value"].iloc[-1])
+            else:
+                row["label_prev_mean"] = np.nan
+                row["label_prev_std"] = np.nan
+                row["label_prev_last"] = np.nan
             for col in feature_cols:
                 row[f"{col}_mean"] = float(win[col].mean())
                 row[f"{col}_std"] = float(win[col].std(ddof=0))
+                row[f"{col}_last"] = float(win[col].iloc[-1])
             window_rows.append(row)
 
     if not window_rows:
@@ -273,26 +287,40 @@ def build_window_table(
     return out.sort_values(["user_id", "window_end"]).reset_index(drop=True)
 
 
-def fit_ridge_time_split(
+def _feature_columns(window_table: pd.DataFrame) -> list[str]:
+    cols = []
+    for col in window_table.columns:
+        if col in ["label_value", "user_id", "window_end"]:
+            continue
+        if (
+            col.startswith("label_prev_")
+            or col.startswith("feature_")
+            or col
+            in [
+                "days_in_window",
+                "day_of_week",
+                "is_weekend",
+            ]
+        ):
+            cols.append(col)
+    return cols
+
+
+def fit_models_time_split(
     window_table: pd.DataFrame,
-) -> tuple[Ridge, pd.DataFrame, dict[str, float]]:
-    """Fit Ridge with temporal split and return predictions.
+) -> tuple[str, pd.DataFrame, pd.DataFrame]:
+    """Fit multiple models on temporal split and pick best MAE.
 
     Args:
         window_table: Window-level feature table.
 
     Returns:
         tuple:
-            - Fitted Ridge model
-            - Prediction DataFrame
-            - Metrics dict
+            - best model name
+            - prediction table
+            - metrics table
     """
-
-    feature_cols = [
-        c
-        for c in window_table.columns
-        if c.endswith("_mean") or c.endswith("_std") or c == "days_in_window"
-    ]
+    feature_cols = _feature_columns(window_table)
     frame = window_table.copy()
     frame = frame.sort_values("window_end").reset_index(drop=True)
     split_idx = int(len(frame) * 0.8)
@@ -302,20 +330,54 @@ def fit_ridge_time_split(
     train = frame.iloc[:split_idx].copy()
     test = frame.iloc[split_idx:].copy()
 
-    x_train = train[feature_cols].to_numpy()
+    # Fill lag NaN with per-train means.
+    train_means = train[feature_cols].mean()
+    x_train_df = train[feature_cols].fillna(train_means)
+    x_test_df = test[feature_cols].fillna(train_means)
     y_train = train["label_value"].to_numpy()
-    x_test = test[feature_cols].to_numpy()
+    y_test = test["label_value"].to_numpy()
 
-    model = Ridge(alpha=1.0, random_state=42)
-    model.fit(x_train, y_train)
-    test["pred"] = model.predict(x_test)
+    pred_cols: dict[str, np.ndarray] = {}
+
+    # Baseline: previous observed label in window.
+    baseline = test["label_prev_last"].fillna(train["label_value"].mean()).to_numpy()
+    pred_cols["baseline_prev_label"] = baseline
+
+    ridge = make_pipeline(
+        StandardScaler(with_mean=True, with_std=True), Ridge(alpha=1.0)
+    )
+    ridge.fit(x_train_df.to_numpy(), y_train)
+    pred_cols["ridge"] = ridge.predict(x_test_df.to_numpy())
+
+    rf = RandomForestRegressor(
+        n_estimators=300,
+        max_depth=10,
+        min_samples_leaf=3,
+        random_state=42,
+        n_jobs=-1,
+    )
+    rf.fit(x_train_df, y_train)
+    pred_cols["random_forest"] = rf.predict(x_test_df)
+
     min_y = float(np.nanmin(train["label_value"]))
     max_y = float(np.nanmax(train["label_value"]))
-    test["pred"] = test["pred"].clip(lower=min_y, upper=max_y)
+    for key, values in pred_cols.items():
+        clipped = np.clip(values, min_y, max_y)
+        test[f"pred_{key}"] = clipped
+
+    metrics_rows: list[dict[str, float | str]] = []
+    for name in pred_cols:
+        y_pred = test[f"pred_{name}"].to_numpy()
+        mae = float(mean_absolute_error(y_test, y_pred))
+        rmse = float(np.sqrt(mean_squared_error(y_test, y_pred)))
+        r2 = float(r2_score(y_test, y_pred))
+        metrics_rows.append({"model": name, "mae": mae, "rmse": rmse, "r2": r2})
+
+    metrics = pd.DataFrame(metrics_rows).sort_values("mae").reset_index(drop=True)
+    best_model = str(metrics.iloc[0]["model"])
+    test["pred"] = test[f"pred_{best_model}"]
     test["abs_err"] = (test["label_value"] - test["pred"]).abs()
-    rmse = float(np.sqrt(((test["label_value"] - test["pred"]) ** 2).mean()))
-    mae = float(test["abs_err"].mean())
-    return model, test, {"mae": mae, "rmse": rmse, "n_test": float(len(test))}
+    return best_model, test, metrics
 
 
 def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
@@ -338,36 +400,41 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         window_days=config.window_days,
         min_days_per_window=config.min_days_per_window,
     )
-    model, pred, metrics = fit_ridge_time_split(window_table)
+    best_model, pred, metrics = fit_models_time_split(window_table)
 
     label_path = config.output_dir / f"studentlife_daily_label_{config.target}.csv"
     feature_path = config.output_dir / f"studentlife_daily_features_{config.target}.csv"
     window_path = config.output_dir / f"studentlife_window_table_{config.target}.csv"
     pred_path = config.output_dir / f"studentlife_predictions_{config.target}.csv"
-    model_path = config.output_dir / f"studentlife_ridge_summary_{config.target}.txt"
+    model_path = config.output_dir / f"studentlife_model_summary_{config.target}.txt"
+    metrics_path = config.output_dir / f"studentlife_model_metrics_{config.target}.csv"
 
     daily_labels.to_csv(label_path, index=False)
     daily_features.to_csv(feature_path, index=False)
     window_table.to_csv(window_path, index=False)
     pred.to_csv(pred_path, index=False)
+    metrics.to_csv(metrics_path, index=False)
     summary = (
-        "StudentLife Ridge model\n"
+        "StudentLife model comparison\n"
         f"target={config.target}\n"
         f"window_days={config.window_days}\n"
         f"min_days_per_window={config.min_days_per_window}\n"
         f"n_windows={len(window_table)}\n"
-        f"n_test={int(metrics['n_test'])}\n"
-        f"test_mae={metrics['mae']:.4f}\n"
-        f"test_rmse={metrics['rmse']:.4f}\n"
+        f"n_test={len(pred)}\n"
+        f"best_model={best_model}\n"
+        f"best_mae={float(metrics.iloc[0]['mae']):.4f}\n"
+        f"best_rmse={float(metrics.iloc[0]['rmse']):.4f}\n"
+        f"best_r2={float(metrics.iloc[0]['r2']):.4f}\n"
     )
     model_path.write_text(summary)
 
     LOGGER.info(
-        "studentlife_done target=%s users=%s windows=%s test_mae=%.4f",
+        "studentlife_done target=%s users=%s windows=%s best_model=%s test_mae=%.4f",
         config.target,
         window_table["user_id"].nunique(),
         len(window_table),
-        metrics["mae"],
+        best_model,
+        float(metrics.iloc[0]["mae"]),
     )
     return {
         "daily_label": label_path,
@@ -375,4 +442,5 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         "window_table": window_path,
         "predictions": pred_path,
         "summary": model_path,
+        "metrics": metrics_path,
     }
