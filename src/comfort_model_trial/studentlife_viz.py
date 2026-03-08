@@ -9,18 +9,22 @@ import numpy as np
 import pandas as pd
 
 
-def generate_visuals(result_dir: Path, target: str) -> list[Path]:
+def generate_visuals(
+    result_dir: Path, target: str, target_transform: str = "raw"
+) -> list[Path]:
     """Generate plots from StudentLife prediction outputs.
 
     Args:
         result_dir: Output directory from StudentLife pipeline.
         target: Target name (`stress` or `mood`).
+        target_transform: Label transform suffix (`raw` or `ma3`).
 
     Returns:
         list[Path]: Saved figure paths.
     """
 
-    pred_path = result_dir / f"studentlife_predictions_{target}.csv"
+    suffix = f"{target}_{target_transform}"
+    pred_path = result_dir / f"studentlife_predictions_{suffix}.csv"
     if not pred_path.exists():
         raise FileNotFoundError(f"Missing predictions file: {pred_path}")
     pred = pd.read_csv(pred_path)
@@ -29,15 +33,16 @@ def generate_visuals(result_dir: Path, target: str) -> list[Path]:
     fig_dir = result_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
 
-    out1 = fig_dir / f"studentlife_actual_vs_pred_{target}.png"
-    out2 = fig_dir / f"studentlife_error_hist_{target}.png"
-    out3 = fig_dir / f"studentlife_timeseries_{target}.png"
-    out4 = fig_dir / f"studentlife_dashboard_{target}.png"
+    out1 = fig_dir / f"studentlife_actual_vs_pred_{suffix}.png"
+    out2 = fig_dir / f"studentlife_error_hist_{suffix}.png"
+    out3 = fig_dir / f"studentlife_timeseries_{suffix}.png"
+    out4 = fig_dir / f"studentlife_dashboard_{suffix}.png"
 
-    _plot_actual_vs_pred(pred, out1, target)
-    _plot_error_hist(pred, out2, target)
-    _plot_timeseries(pred, out3, target)
-    _plot_dashboard(pred, out4, target)
+    title = f"{target} ({target_transform})"
+    _plot_actual_vs_pred(pred, out1, title)
+    _plot_error_hist(pred, out2, title)
+    _plot_timeseries(pred, out3, title)
+    _plot_dashboard(pred, out4, title)
 
     return [out1, out2, out3, out4]
 

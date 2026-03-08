@@ -18,6 +18,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--target", type=str, default="stress", choices=["stress", "mood"]
     )
+    parser.add_argument(
+        "--target-transform",
+        type=str,
+        default="raw",
+        choices=["raw", "ma3"],
+    )
     return parser.parse_args()
 
 
@@ -30,7 +36,11 @@ def main() -> None:
     from comfort_model_trial.studentlife_viz import generate_visuals
 
     result_dir = project_root / "data" / "external" / "studentlife"
-    outputs = generate_visuals(result_dir=result_dir, target=args.target)
+    outputs = generate_visuals(
+        result_dir=result_dir,
+        target=args.target,
+        target_transform=args.target_transform,
+    )
     for path in outputs:
         print(path)
 

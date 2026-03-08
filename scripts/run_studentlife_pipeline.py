@@ -19,6 +19,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--target", type=str, default="stress", choices=["stress", "mood"]
     )
+    parser.add_argument(
+        "--target-transform",
+        type=str,
+        default="raw",
+        choices=["raw", "ma3"],
+    )
     parser.add_argument("--window-days", type=int, default=14)
     parser.add_argument("--min-days", type=int, default=7)
     parser.add_argument(
@@ -47,6 +53,7 @@ def main() -> None:
         data_root=(project_root / args.data_root),
         output_dir=project_root / "data" / "external" / "studentlife",
         target=args.target,
+        target_transform=args.target_transform,
         window_days=args.window_days,
         min_days_per_window=args.min_days,
     )

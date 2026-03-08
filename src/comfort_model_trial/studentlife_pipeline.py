@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import json
 import logging
 import re
-import json
 
 import numpy as np
 import pandas as pd
@@ -17,7 +17,6 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 LOGGER = logging.getLogger(__name__)
-
 USER_PATTERN = re.compile(r"(u\d{2})", flags=re.IGNORECASE)
 
 
@@ -26,16 +25,18 @@ class StudentLifeConfig:
     """Configuration for StudentLife modeling.
 
     Args:
-        data_root: Root directory containing extracted StudentLife CSVs.
+        data_root: Root directory containing extracted StudentLife files.
         output_dir: Output directory.
         target: Subjective target name (`stress` or `mood`).
-        window_days: Rolling window size in days (e.g., 14 or 21).
+        target_transform: Label transform (`raw` or `ma3`).
+        window_days: Rolling window size in days.
         min_days_per_window: Minimum day count needed in a window.
     """
 
     data_root: Path
     output_dir: Path
     target: str = "stress"
+    target_transform: str = "raw"
     window_days: int = 14
     min_days_per_window: int = 7
 
@@ -57,13 +58,15 @@ def _guess_datetime_column(frame: pd.DataFrame) -> str | None:
         "start",
         "end",
         "localtime",
+        "resp_time",
     ]
     cols = {c.lower(): c for c in frame.columns}
     for cand in candidates:
         if cand in cols:
             return cols[cand]
     for col in frame.columns:
-        if "time" in col.lower() or "date" in col.lower():
+        col_l = col.lower()
+        if "time" in col_l or "date" in col_l:
             return col
     return None
 
@@ -98,12 +101,11 @@ def _load_table(path: Path) -> pd.DataFrame:
 
 
 def _is_label_file(path: Path, target: str) -> bool:
-    name = path.name.lower()
-    return target in name
+    return target in path.name.lower()
 
 
 def _find_numeric_value_column(frame: pd.DataFrame, dt_col: str) -> str | None:
-    candidate_cols = []
+    candidate_cols: list[tuple[str, float]] = []
     for col in frame.columns:
         if col == dt_col:
             continue
@@ -111,23 +113,15 @@ def _find_numeric_value_column(frame: pd.DataFrame, dt_col: str) -> str | None:
             continue
         numeric = pd.to_numeric(frame[col], errors="coerce")
         if numeric.notna().mean() > 0.5:
-            candidate_cols.append((col, numeric.std(skipna=True)))
+            candidate_cols.append((col, float(numeric.std(skipna=True))))
     if not candidate_cols:
         return None
-    candidate_cols.sort(key=lambda x: x[1] if pd.notna(x[1]) else 0, reverse=True)
+    candidate_cols.sort(key=lambda x: x[1] if pd.notna(x[1]) else 0.0, reverse=True)
     return candidate_cols[0][0]
 
 
 def build_daily_label_table(root: Path, target: str) -> pd.DataFrame:
-    """Build daily subjective label table from CSV files.
-
-    Args:
-        root: StudentLife extracted root.
-        target: Target keyword (`stress` or `mood`).
-
-    Returns:
-        pd.DataFrame: Columns: user_id, date, label_value.
-    """
+    """Build daily subjective label table from files."""
 
     rows: list[pd.DataFrame] = []
     for path in _find_data_files(root):
@@ -142,12 +136,14 @@ def build_daily_label_table(root: Path, target: str) -> pd.DataFrame:
             continue
         if frame.empty:
             continue
+
         dt_col = _guess_datetime_column(frame)
         if dt_col is None:
             continue
         val_col = _find_numeric_value_column(frame, dt_col=dt_col)
         if val_col is None:
             continue
+
         dt = _to_datetime(frame[dt_col])
         values = pd.to_numeric(frame[val_col], errors="coerce")
         tmp = pd.DataFrame(
@@ -156,30 +152,40 @@ def build_daily_label_table(root: Path, target: str) -> pd.DataFrame:
         tmp = tmp.dropna(subset=["date", "label_value"])
         if tmp.empty:
             continue
-        daily = tmp.groupby(["user_id", "date"], as_index=False)["label_value"].mean()
-        rows.append(daily)
+        rows.append(
+            tmp.groupby(["user_id", "date"], as_index=False)["label_value"].mean()
+        )
 
     if not rows:
         raise RuntimeError(
             f"No label files found for target={target}. "
             "Check extracted StudentLife files under data/raw/studentlife."
         )
+
     out = pd.concat(rows, ignore_index=True)
     out = out.groupby(["user_id", "date"], as_index=False)["label_value"].mean()
     out["date"] = pd.to_datetime(out["date"])
     return out.sort_values(["user_id", "date"]).reset_index(drop=True)
 
 
+def apply_target_transform(daily_labels: pd.DataFrame, transform: str) -> pd.DataFrame:
+    """Apply target transform (`raw` or `ma3`)."""
+
+    out = daily_labels.copy().sort_values(["user_id", "date"]).reset_index(drop=True)
+    if transform == "raw":
+        return out
+    if transform == "ma3":
+        out["label_value"] = (
+            out.groupby("user_id")["label_value"]
+            .transform(lambda s: s.rolling(3, min_periods=1).mean())
+            .astype(float)
+        )
+        return out
+    raise ValueError(f"Unsupported target transform: {transform}")
+
+
 def build_daily_feature_table(root: Path, target: str) -> pd.DataFrame:
-    """Build daily feature table from non-label CSV files.
-
-    Args:
-        root: StudentLife extracted root.
-        target: Target keyword used to skip label files.
-
-    Returns:
-        pd.DataFrame: Columns include user_id/date and feature_* columns.
-    """
+    """Build daily feature table from non-label CSV files."""
 
     pieces: list[pd.DataFrame] = []
     for path in _find_data_files(root):
@@ -231,14 +237,8 @@ def build_window_table(
 ) -> pd.DataFrame:
     """Construct per-user rolling windows with aggregated features.
 
-    Args:
-        daily_labels: user/date/label_value table.
-        daily_features: user/date/feature_* table.
-        window_days: Window width in days.
-        min_days_per_window: Minimum observed days in window.
-
-    Returns:
-        pd.DataFrame: Window-level modeling table.
+    Features are computed from history up to day t-1 (leakage-safe).
+    Target is day t label_value.
     """
 
     feature_cols = [c for c in daily_features.columns if c.startswith("feature_")]
@@ -246,61 +246,70 @@ def build_window_table(
     merged[feature_cols] = merged[feature_cols].fillna(0.0)
     merged = merged.sort_values(["user_id", "date"]).reset_index(drop=True)
 
-    window_rows: list[dict[str, float | str | pd.Timestamp]] = []
+    rows: list[dict[str, float | str | pd.Timestamp]] = []
     for user_id, group in merged.groupby("user_id"):
         group = group.sort_values("date").reset_index(drop=True)
         for i in range(len(group)):
             end_date = group.loc[i, "date"]
             start_date = end_date - pd.Timedelta(days=window_days - 1)
-            win = group[(group["date"] >= start_date) & (group["date"] <= end_date)]
-            if len(win) < min_days_per_window:
+            hist = group[(group["date"] >= start_date) & (group["date"] < end_date)]
+            if len(hist) < min_days_per_window:
                 continue
-            prev = win[win["date"] < end_date]
+
             row: dict[str, float | str | pd.Timestamp] = {
                 "user_id": user_id,
                 "window_end": end_date,
-                "days_in_window": float(len(win)),
+                "days_in_window": float(len(hist)),
                 "label_value": float(group.loc[i, "label_value"]),
                 "day_of_week": float(end_date.dayofweek),
                 "is_weekend": float(end_date.dayofweek >= 5),
+                "label_prev_mean": float(hist["label_value"].mean()),
+                "label_prev_std": float(hist["label_value"].std(ddof=0)),
+                "label_prev_last": float(hist["label_value"].iloc[-1]),
+                "label_prev_ma3": float(hist["label_value"].tail(3).mean()),
+                "label_prev_ma7": float(hist["label_value"].tail(7).mean()),
             }
-            if not prev.empty:
-                row["label_prev_mean"] = float(prev["label_value"].mean())
-                row["label_prev_std"] = float(prev["label_value"].std(ddof=0))
-                row["label_prev_last"] = float(prev["label_value"].iloc[-1])
+            if len(hist) >= 2:
+                x_idx = np.arange(len(hist), dtype=float)
+                row["label_prev_trend"] = float(
+                    np.polyfit(x_idx, hist["label_value"].to_numpy(), deg=1)[0]
+                )
             else:
-                row["label_prev_mean"] = np.nan
-                row["label_prev_std"] = np.nan
-                row["label_prev_last"] = np.nan
-            for col in feature_cols:
-                row[f"{col}_mean"] = float(win[col].mean())
-                row[f"{col}_std"] = float(win[col].std(ddof=0))
-                row[f"{col}_last"] = float(win[col].iloc[-1])
-            window_rows.append(row)
+                row["label_prev_trend"] = 0.0
 
-    if not window_rows:
+            for col in feature_cols:
+                series = hist[col].to_numpy(dtype=float)
+                row[f"{col}_mean"] = float(np.nanmean(series))
+                row[f"{col}_std"] = float(np.nanstd(series))
+                row[f"{col}_last"] = float(series[-1])
+                row[f"{col}_ma3"] = float(np.nanmean(series[-3:]))
+                row[f"{col}_ma7"] = float(np.nanmean(series[-7:]))
+                if len(series) >= 2:
+                    x_idx = np.arange(len(series), dtype=float)
+                    row[f"{col}_trend"] = float(np.polyfit(x_idx, series, deg=1)[0])
+                else:
+                    row[f"{col}_trend"] = 0.0
+
+            rows.append(row)
+
+    if not rows:
         raise RuntimeError(
-            "No valid windows were created. Increase period or lower min_days_per_window."
+            "No valid windows were created. Adjust window/min_days settings."
         )
 
-    out = pd.DataFrame(window_rows).fillna(0.0)
+    out = pd.DataFrame(rows).fillna(0.0)
     return out.sort_values(["user_id", "window_end"]).reset_index(drop=True)
 
 
 def _feature_columns(window_table: pd.DataFrame) -> list[str]:
-    cols = []
+    cols: list[str] = []
     for col in window_table.columns:
         if col in ["label_value", "user_id", "window_end"]:
             continue
         if (
             col.startswith("label_prev_")
             or col.startswith("feature_")
-            or col
-            in [
-                "days_in_window",
-                "day_of_week",
-                "is_weekend",
-            ]
+            or col in ["days_in_window", "day_of_week", "is_weekend"]
         ):
             cols.append(col)
     return cols
@@ -309,20 +318,10 @@ def _feature_columns(window_table: pd.DataFrame) -> list[str]:
 def fit_models_time_split(
     window_table: pd.DataFrame,
 ) -> tuple[str, pd.DataFrame, pd.DataFrame]:
-    """Fit multiple models on temporal split and pick best MAE.
+    """Fit multiple models on temporal split and pick best MAE."""
 
-    Args:
-        window_table: Window-level feature table.
-
-    Returns:
-        tuple:
-            - best model name
-            - prediction table
-            - metrics table
-    """
     feature_cols = _feature_columns(window_table)
-    frame = window_table.copy()
-    frame = frame.sort_values("window_end").reset_index(drop=True)
+    frame = window_table.copy().sort_values("window_end").reset_index(drop=True)
     split_idx = int(len(frame) * 0.8)
     if split_idx < 10:
         raise RuntimeError("Not enough windows for train/test split.")
@@ -330,24 +329,23 @@ def fit_models_time_split(
     train = frame.iloc[:split_idx].copy()
     test = frame.iloc[split_idx:].copy()
 
-    # Fill lag NaN with per-train means.
     train_means = train[feature_cols].mean()
-    x_train_df = train[feature_cols].fillna(train_means)
-    x_test_df = test[feature_cols].fillna(train_means)
+    x_train = train[feature_cols].fillna(train_means)
+    x_test = test[feature_cols].fillna(train_means)
     y_train = train["label_value"].to_numpy()
     y_test = test["label_value"].to_numpy()
 
-    pred_cols: dict[str, np.ndarray] = {}
+    preds: dict[str, np.ndarray] = {}
 
-    # Baseline: previous observed label in window.
-    baseline = test["label_prev_last"].fillna(train["label_value"].mean()).to_numpy()
-    pred_cols["baseline_prev_label"] = baseline
+    preds["baseline_prev_label"] = (
+        test["label_prev_last"].fillna(train["label_value"].mean()).to_numpy()
+    )
 
     ridge = make_pipeline(
         StandardScaler(with_mean=True, with_std=True), Ridge(alpha=1.0)
     )
-    ridge.fit(x_train_df.to_numpy(), y_train)
-    pred_cols["ridge"] = ridge.predict(x_test_df.to_numpy())
+    ridge.fit(x_train.to_numpy(), y_train)
+    preds["ridge"] = ridge.predict(x_test.to_numpy())
 
     rf = RandomForestRegressor(
         n_estimators=300,
@@ -356,17 +354,16 @@ def fit_models_time_split(
         random_state=42,
         n_jobs=-1,
     )
-    rf.fit(x_train_df, y_train)
-    pred_cols["random_forest"] = rf.predict(x_test_df)
+    rf.fit(x_train, y_train)
+    preds["random_forest"] = rf.predict(x_test)
 
-    min_y = float(np.nanmin(train["label_value"]))
-    max_y = float(np.nanmax(train["label_value"]))
-    for key, values in pred_cols.items():
-        clipped = np.clip(values, min_y, max_y)
-        test[f"pred_{key}"] = clipped
+    min_y = float(np.nanmin(y_train))
+    max_y = float(np.nanmax(y_train))
+    for name, arr in preds.items():
+        test[f"pred_{name}"] = np.clip(arr, min_y, max_y)
 
     metrics_rows: list[dict[str, float | str]] = []
-    for name in pred_cols:
+    for name in preds:
         y_pred = test[f"pred_{name}"].to_numpy()
         mae = float(mean_absolute_error(y_test, y_pred))
         rmse = float(np.sqrt(mean_squared_error(y_test, y_pred)))
@@ -381,18 +378,14 @@ def fit_models_time_split(
 
 
 def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
-    """Run full StudentLife windowed modeling pipeline.
-
-    Args:
-        config: StudentLife configuration.
-
-    Returns:
-        dict[str, Path]: Saved artifact paths.
-    """
+    """Run full StudentLife windowed modeling pipeline."""
 
     config.output_dir.mkdir(parents=True, exist_ok=True)
 
     daily_labels = build_daily_label_table(config.data_root, target=config.target)
+    daily_labels = apply_target_transform(
+        daily_labels, transform=config.target_transform
+    )
     daily_features = build_daily_feature_table(config.data_root, target=config.target)
     window_table = build_window_table(
         daily_labels=daily_labels,
@@ -402,21 +395,24 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
     )
     best_model, pred, metrics = fit_models_time_split(window_table)
 
-    label_path = config.output_dir / f"studentlife_daily_label_{config.target}.csv"
+    suffix = f"{config.target}_{config.target_transform}"
+    label_path = config.output_dir / f"studentlife_daily_label_{suffix}.csv"
     feature_path = config.output_dir / f"studentlife_daily_features_{config.target}.csv"
-    window_path = config.output_dir / f"studentlife_window_table_{config.target}.csv"
-    pred_path = config.output_dir / f"studentlife_predictions_{config.target}.csv"
-    model_path = config.output_dir / f"studentlife_model_summary_{config.target}.txt"
-    metrics_path = config.output_dir / f"studentlife_model_metrics_{config.target}.csv"
+    window_path = config.output_dir / f"studentlife_window_table_{suffix}.csv"
+    pred_path = config.output_dir / f"studentlife_predictions_{suffix}.csv"
+    model_path = config.output_dir / f"studentlife_model_summary_{suffix}.txt"
+    metrics_path = config.output_dir / f"studentlife_model_metrics_{suffix}.csv"
 
     daily_labels.to_csv(label_path, index=False)
     daily_features.to_csv(feature_path, index=False)
     window_table.to_csv(window_path, index=False)
     pred.to_csv(pred_path, index=False)
     metrics.to_csv(metrics_path, index=False)
+
     summary = (
         "StudentLife model comparison\n"
         f"target={config.target}\n"
+        f"target_transform={config.target_transform}\n"
         f"window_days={config.window_days}\n"
         f"min_days_per_window={config.min_days_per_window}\n"
         f"n_windows={len(window_table)}\n"
@@ -429,8 +425,9 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
     model_path.write_text(summary)
 
     LOGGER.info(
-        "studentlife_done target=%s users=%s windows=%s best_model=%s test_mae=%.4f",
+        "studentlife_done target=%s transform=%s users=%s windows=%s best_model=%s test_mae=%.4f",
         config.target,
+        config.target_transform,
         window_table["user_id"].nunique(),
         len(window_table),
         best_model,
