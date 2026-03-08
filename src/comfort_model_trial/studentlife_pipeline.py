@@ -43,6 +43,7 @@ class StudentLifeConfig:
     window_days: int = 14
     min_days_per_window: int = 7
     n_tendency_types: int = 4
+    min_users_per_type: int = 3
 
 
 def _infer_user_from_path(path: Path) -> str | None:
@@ -370,6 +371,7 @@ def _append_tendency_type_features(
     test: pd.DataFrame,
     base_feature_cols: list[str],
     n_tendency_types: int,
+    min_users_per_type: int,
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[str], pd.DataFrame]:
     """Assign tendency types and append one-hot type features to each split."""
 
@@ -383,37 +385,73 @@ def _append_tendency_type_features(
         train_map = {u: 0 for u in train_prof["user_id"].tolist()}
         test_prof = _build_tendency_profile_table(test_out, base_feature_cols)
         test_map = {u: 0 for u in test_prof["user_id"].tolist()}
-        type_summary = pd.DataFrame(
-            {
-                "user_id": list(train_map.keys()) + list(test_map.keys()),
-                "tendency_type": [0] * (len(train_map) + len(test_map)),
-            }
-        ).drop_duplicates(subset=["user_id"])
+        centers = train_prof[prof_cols].mean().to_frame().T
+        centers["tendency_type"] = 0
+        centers["n_train_users"] = float(len(train_prof))
+        centers["n_train_windows"] = float(len(train_out))
+        type_summary = centers[
+            ["tendency_type", "n_train_users", "n_train_windows"] + prof_cols
+        ]
     else:
         scaler = StandardScaler(with_mean=True, with_std=True)
         x_train_prof = scaler.fit_transform(train_prof[prof_cols].to_numpy())
         km = KMeans(n_clusters=n_clusters, random_state=42, n_init=20)
         train_labels = km.fit_predict(x_train_prof)
-        train_map = dict(zip(train_prof["user_id"].tolist(), train_labels.tolist()))
-
         test_prof = _build_tendency_profile_table(test_out, base_feature_cols)
         x_test_prof = scaler.transform(test_prof[prof_cols].to_numpy())
         test_labels = km.predict(x_test_prof)
+
+        counts = pd.Series(train_labels).value_counts().to_dict()
+        large_types = sorted([k for k, v in counts.items() if int(v) >= min_users_per_type])
+        if not large_types:
+            large_types = [max(counts.items(), key=lambda x: x[1])[0]]
+
+        center_scaled = km.cluster_centers_
+        remap: dict[int, int] = {}
+        for k in range(n_clusters):
+            if k in large_types:
+                remap[k] = k
+            else:
+                dists = [(g, float(np.linalg.norm(center_scaled[k] - center_scaled[g]))) for g in large_types]
+                remap[k] = min(dists, key=lambda x: x[1])[0]
+
+        train_labels = np.array([remap[int(k)] for k in train_labels], dtype=int)
+        test_labels = np.array([remap[int(k)] for k in test_labels], dtype=int)
+        uniq = sorted(np.unique(train_labels).tolist())
+        compact = {old: new for new, old in enumerate(uniq)}
+        train_labels = np.array([compact[int(k)] for k in train_labels], dtype=int)
+        test_labels = np.array([compact[int(k)] for k in test_labels], dtype=int)
+
+        train_map = dict(zip(train_prof["user_id"].tolist(), train_labels.tolist()))
         test_map = dict(zip(test_prof["user_id"].tolist(), test_labels.tolist()))
 
         centers = pd.DataFrame(
             scaler.inverse_transform(km.cluster_centers_), columns=prof_cols
         )
-        centers["tendency_type"] = np.arange(n_clusters, dtype=int)
+        centers["tendency_type_raw"] = np.arange(n_clusters, dtype=int)
+        centers["tendency_type"] = centers["tendency_type_raw"].map(remap).map(compact)
+        centers = centers.groupby("tendency_type", as_index=False)[prof_cols].mean()
         train_profile_labeled = train_prof.copy()
         train_profile_labeled["tendency_type"] = train_profile_labeled["user_id"].map(
             train_map
         )
+        per_user_windows = train_out.groupby("user_id", as_index=False).size().rename(
+            columns={"size": "user_windows"}
+        )
         type_summary = (
             train_profile_labeled.groupby("tendency_type", as_index=False)
+            .agg(n_train_users=("user_id", "nunique"))
+            .merge(
+                train_profile_labeled[["user_id", "tendency_type"]].merge(
+                    per_user_windows, on="user_id", how="left"
+                ),
+                on="tendency_type",
+                how="left",
+            )
+            .groupby("tendency_type", as_index=False)
             .agg(
-                n_train_users=("user_id", "nunique"),
-                n_train_windows=("user_id", lambda s: float(train_out["user_id"].isin(s).sum())),
+                n_train_users=("n_train_users", "max"),
+                n_train_windows=("user_windows", "sum"),
             )
             .merge(centers, on="tendency_type", how="left")
             .sort_values("tendency_type")
@@ -531,6 +569,14 @@ def _fit_prediction_dict(
     x_train = train[feature_cols].fillna(train_means)
     x_test = test[feature_cols].fillna(train_means)
     y_train = train["label_value"].to_numpy(dtype=float)
+    type_counts = train["tendency_type"].value_counts().to_dict()
+    train_weights = train["tendency_type"].map(
+        lambda t: 1.0 / float(type_counts.get(int(t), 1))
+    ).to_numpy(dtype=float)
+    if np.isfinite(train_weights).all() and train_weights.sum() > 0.0:
+        train_weights = train_weights * (len(train_weights) / train_weights.sum())
+    else:
+        train_weights = np.ones(len(train), dtype=float)
 
     preds: dict[str, np.ndarray] = {}
     preds["baseline_prev_label"] = (
@@ -540,7 +586,7 @@ def _fit_prediction_dict(
     ridge = make_pipeline(
         StandardScaler(with_mean=True, with_std=True), Ridge(alpha=1.0)
     )
-    ridge.fit(x_train.to_numpy(), y_train)
+    ridge.fit(x_train.to_numpy(), y_train, ridge__sample_weight=train_weights)
     preds["ridge"] = ridge.predict(x_test.to_numpy())
 
     rf = RandomForestRegressor(
@@ -556,7 +602,7 @@ def _fit_prediction_dict(
             message="`sklearn.utils.parallel.delayed` should be used",
             category=UserWarning,
         )
-        rf.fit(x_train, y_train)
+        rf.fit(x_train, y_train, sample_weight=train_weights)
         preds["random_forest"] = rf.predict(x_test)
 
     x_train_user_z, x_test_user_z = _userwise_standardize_features(
@@ -566,7 +612,7 @@ def _fit_prediction_dict(
         train=train, test=test
     )
     ridge_user = Ridge(alpha=1.0)
-    ridge_user.fit(x_train_user_z.to_numpy(), y_train_user_z)
+    ridge_user.fit(x_train_user_z.to_numpy(), y_train_user_z, sample_weight=train_weights)
     pred_user_z = ridge_user.predict(x_test_user_z.to_numpy())
     preds["ridge_user_std"] = (
         pred_user_z * test_sd.to_numpy(dtype=float) + test_mu.to_numpy(dtype=float)
@@ -576,15 +622,53 @@ def _fit_prediction_dict(
     ridge_res = make_pipeline(
         StandardScaler(with_mean=True, with_std=True), Ridge(alpha=1.0)
     )
-    ridge_res.fit(x_train.to_numpy(), y_train_res)
+    ridge_res.fit(x_train.to_numpy(), y_train_res, ridge__sample_weight=train_weights)
     pred_res = ridge_res.predict(x_test.to_numpy())
     preds["ridge_residual"] = pred_res + test["label_prev_last"].to_numpy(dtype=float)
+
+    base_global = make_pipeline(
+        StandardScaler(with_mean=True, with_std=True), Ridge(alpha=1.0)
+    )
+    base_global.fit(x_train.to_numpy(), y_train, ridge__sample_weight=train_weights)
+    global_train = base_global.predict(x_train.to_numpy())
+    global_test = base_global.predict(x_test.to_numpy())
+
+    residual_test = np.zeros(len(test), dtype=float)
+    for t in sorted(train["tendency_type"].unique()):
+        tr_idx = train["tendency_type"] == t
+        te_idx = test["tendency_type"] == t
+        if te_idx.sum() == 0:
+            continue
+        if tr_idx.sum() < 8:
+            residual_test[te_idx.to_numpy()] = 0.0
+            continue
+        y_res_t = y_train[tr_idx.to_numpy()] - global_train[tr_idx.to_numpy()]
+        x_tr_t = x_train.loc[tr_idx, :]
+        x_te_t = x_test.loc[te_idx, :]
+        w_t = train_weights[tr_idx.to_numpy()]
+        model_t = make_pipeline(
+            StandardScaler(with_mean=True, with_std=True), Ridge(alpha=1.0)
+        )
+        model_t.fit(x_tr_t.to_numpy(), y_res_t, ridge__sample_weight=w_t)
+        residual_test[te_idx.to_numpy()] = model_t.predict(x_te_t.to_numpy())
+    preds["ridge_type_residual"] = global_test + residual_test
 
     return preds
 
 
+def _macro_mae_by_type(frame: pd.DataFrame, pred_col: str) -> float:
+    maes: list[float] = []
+    for _, grp in frame.groupby("tendency_type"):
+        if grp.empty:
+            continue
+        maes.append(float(mean_absolute_error(grp["label_value"], grp[pred_col])))
+    if not maes:
+        return float("nan")
+    return float(np.mean(maes))
+
+
 def fit_models_time_split(
-    window_table: pd.DataFrame, n_tendency_types: int
+    window_table: pd.DataFrame, n_tendency_types: int, min_users_per_type: int
 ) -> tuple[str, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Fit multiple models on temporal split and pick best MAE."""
 
@@ -602,6 +686,7 @@ def fit_models_time_split(
         test=test,
         base_feature_cols=base_feature_cols,
         n_tendency_types=n_tendency_types,
+        min_users_per_type=min_users_per_type,
     )
 
     y_train = train["label_value"].to_numpy(dtype=float)
@@ -635,6 +720,7 @@ def fit_models_time_split(
                 "rmse": rmse,
                 "r2": r2,
                 "direction_acc": direction_acc,
+                "macro_mae": _macro_mae_by_type(test, f"pred_{name}"),
             }
         )
         type_rows.extend(
@@ -657,7 +743,7 @@ def fit_models_time_split(
 
 
 def evaluate_leave_one_user_out(
-    window_table: pd.DataFrame, n_tendency_types: int
+    window_table: pd.DataFrame, n_tendency_types: int, min_users_per_type: int
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Evaluate model family with leave-one-user-out protocol.
 
@@ -682,6 +768,7 @@ def evaluate_leave_one_user_out(
             test=test,
             base_feature_cols=base_feature_cols,
             n_tendency_types=n_tendency_types,
+            min_users_per_type=min_users_per_type,
         )
 
         y_train = train["label_value"].to_numpy(dtype=float)
@@ -712,6 +799,9 @@ def evaluate_leave_one_user_out(
                     "rmse": rmse,
                     "r2": r2,
                     "direction_acc": direction_acc,
+                    "macro_mae": _macro_mae_by_type(
+                        test.assign(tmp_pred=y_pred), "tmp_pred"
+                    ),
                 }
             )
             pred_df = test.copy()
@@ -747,10 +837,14 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         min_days_per_window=config.min_days_per_window,
     )
     best_model, pred, metrics, metrics_by_type_time, type_profiles = fit_models_time_split(
-        window_table, n_tendency_types=config.n_tendency_types
+        window_table,
+        n_tendency_types=config.n_tendency_types,
+        min_users_per_type=config.min_users_per_type,
     )
     louo, metrics_by_type_louo = evaluate_leave_one_user_out(
-        window_table, n_tendency_types=config.n_tendency_types
+        window_table,
+        n_tendency_types=config.n_tendency_types,
+        min_users_per_type=config.min_users_per_type,
     )
 
     suffix = f"{config.target}_{config.target_transform}"
@@ -781,6 +875,7 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         louo.groupby("model", as_index=False)
         .agg(
             mae_mean=("mae", "mean"),
+            macro_mae_mean=("macro_mae", "mean"),
             rmse_mean=("rmse", "mean"),
             r2_mean=("r2", "mean"),
             direction_acc_mean=("direction_acc", "mean"),
@@ -801,7 +896,9 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         f"best_rmse={float(metrics.iloc[0]['rmse']):.4f}\n"
         f"best_r2={float(metrics.iloc[0]['r2']):.4f}\n"
         f"best_direction_acc={float(metrics.iloc[0]['direction_acc']):.4f}\n"
+        f"best_macro_mae={float(metrics.iloc[0]['macro_mae']):.4f}\n"
         f"n_tendency_types={config.n_tendency_types}\n"
+        f"min_users_per_type={config.min_users_per_type}\n"
         "\n[LOUO mean metrics]\n"
         + louo_summary.to_string(index=False)
         + "\n"
