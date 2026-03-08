@@ -37,6 +37,7 @@ uv run python scripts/run_studentlife_pipeline.py --target stress --target-trans
 - `data/external/studentlife/studentlife_predictions_<target>_<transform>.csv`
 - `data/external/studentlife/studentlife_model_summary_<target>_<transform>.txt`
 - `data/external/studentlife/studentlife_model_metrics_<target>_<transform>.csv`
+- `data/external/studentlife/studentlife_model_metrics_louo_<target>_<transform>.csv`
 
 ## Visualization
 

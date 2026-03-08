@@ -368,13 +368,107 @@ def fit_models_time_split(
         mae = float(mean_absolute_error(y_test, y_pred))
         rmse = float(np.sqrt(mean_squared_error(y_test, y_pred)))
         r2 = float(r2_score(y_test, y_pred))
-        metrics_rows.append({"model": name, "mae": mae, "rmse": rmse, "r2": r2})
+        prev = test["label_prev_last"].to_numpy()
+        valid_dir = np.isfinite(prev)
+        if valid_dir.any():
+            dir_true = np.sign(y_test[valid_dir] - prev[valid_dir])
+            dir_pred = np.sign(y_pred[valid_dir] - prev[valid_dir])
+            direction_acc = float((dir_true == dir_pred).mean())
+        else:
+            direction_acc = float("nan")
+        metrics_rows.append(
+            {
+                "model": name,
+                "mae": mae,
+                "rmse": rmse,
+                "r2": r2,
+                "direction_acc": direction_acc,
+            }
+        )
 
     metrics = pd.DataFrame(metrics_rows).sort_values("mae").reset_index(drop=True)
     best_model = str(metrics.iloc[0]["model"])
     test["pred"] = test[f"pred_{best_model}"]
     test["abs_err"] = (test["label_value"] - test["pred"]).abs()
     return best_model, test, metrics
+
+
+def evaluate_leave_one_user_out(window_table: pd.DataFrame) -> pd.DataFrame:
+    """Evaluate model family with leave-one-user-out protocol.
+
+    Args:
+        window_table: Window-level dataset.
+
+    Returns:
+        pd.DataFrame: Per-user and model metrics.
+    """
+
+    feature_cols = _feature_columns(window_table)
+    rows: list[dict[str, float | str]] = []
+
+    for test_user in sorted(window_table["user_id"].unique()):
+        train = window_table[window_table["user_id"] != test_user].copy()
+        test = window_table[window_table["user_id"] == test_user].copy()
+        if len(train) < 30 or len(test) < 5:
+            continue
+
+        train_means = train[feature_cols].mean()
+        x_train = train[feature_cols].fillna(train_means)
+        x_test = test[feature_cols].fillna(train_means)
+        y_train = train["label_value"].to_numpy()
+        y_test = test["label_value"].to_numpy()
+
+        preds: dict[str, np.ndarray] = {}
+        preds["baseline_prev_label"] = (
+            test["label_prev_last"].fillna(train["label_value"].mean()).to_numpy()
+        )
+
+        ridge = make_pipeline(
+            StandardScaler(with_mean=True, with_std=True), Ridge(alpha=1.0)
+        )
+        ridge.fit(x_train.to_numpy(), y_train)
+        preds["ridge"] = ridge.predict(x_test.to_numpy())
+
+        rf = RandomForestRegressor(
+            n_estimators=300,
+            max_depth=10,
+            min_samples_leaf=3,
+            random_state=42,
+            n_jobs=-1,
+        )
+        rf.fit(x_train, y_train)
+        preds["random_forest"] = rf.predict(x_test)
+
+        min_y = float(np.nanmin(y_train))
+        max_y = float(np.nanmax(y_train))
+        prev = test["label_prev_last"].to_numpy()
+        valid_dir = np.isfinite(prev)
+        for model_name, arr in preds.items():
+            y_pred = np.clip(arr, min_y, max_y)
+            mae = float(mean_absolute_error(y_test, y_pred))
+            rmse = float(np.sqrt(mean_squared_error(y_test, y_pred)))
+            r2 = float(r2_score(y_test, y_pred))
+            if valid_dir.any():
+                dir_true = np.sign(y_test[valid_dir] - prev[valid_dir])
+                dir_pred = np.sign(y_pred[valid_dir] - prev[valid_dir])
+                direction_acc = float((dir_true == dir_pred).mean())
+            else:
+                direction_acc = float("nan")
+            rows.append(
+                {
+                    "test_user": test_user,
+                    "model": model_name,
+                    "n_test": float(len(test)),
+                    "mae": mae,
+                    "rmse": rmse,
+                    "r2": r2,
+                    "direction_acc": direction_acc,
+                }
+            )
+
+    if not rows:
+        raise RuntimeError("LOUO evaluation produced no valid folds.")
+    return pd.DataFrame(rows)
 
 
 def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
@@ -394,6 +488,7 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         min_days_per_window=config.min_days_per_window,
     )
     best_model, pred, metrics = fit_models_time_split(window_table)
+    louo = evaluate_leave_one_user_out(window_table)
 
     suffix = f"{config.target}_{config.target_transform}"
     label_path = config.output_dir / f"studentlife_daily_label_{suffix}.csv"
@@ -402,12 +497,25 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
     pred_path = config.output_dir / f"studentlife_predictions_{suffix}.csv"
     model_path = config.output_dir / f"studentlife_model_summary_{suffix}.txt"
     metrics_path = config.output_dir / f"studentlife_model_metrics_{suffix}.csv"
+    louo_path = config.output_dir / f"studentlife_model_metrics_louo_{suffix}.csv"
 
     daily_labels.to_csv(label_path, index=False)
     daily_features.to_csv(feature_path, index=False)
     window_table.to_csv(window_path, index=False)
     pred.to_csv(pred_path, index=False)
     metrics.to_csv(metrics_path, index=False)
+    louo.to_csv(louo_path, index=False)
+
+    louo_summary = (
+        louo.groupby("model", as_index=False)
+        .agg(
+            mae_mean=("mae", "mean"),
+            rmse_mean=("rmse", "mean"),
+            r2_mean=("r2", "mean"),
+            direction_acc_mean=("direction_acc", "mean"),
+        )
+        .sort_values("mae_mean")
+    )
 
     summary = (
         "StudentLife model comparison\n"
@@ -421,6 +529,10 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         f"best_mae={float(metrics.iloc[0]['mae']):.4f}\n"
         f"best_rmse={float(metrics.iloc[0]['rmse']):.4f}\n"
         f"best_r2={float(metrics.iloc[0]['r2']):.4f}\n"
+        f"best_direction_acc={float(metrics.iloc[0]['direction_acc']):.4f}\n"
+        "\n[LOUO mean metrics]\n"
+        + louo_summary.to_string(index=False)
+        + "\n"
     )
     model_path.write_text(summary)
 
@@ -440,4 +552,5 @@ def run_pipeline(config: StudentLifeConfig) -> dict[str, Path]:
         "predictions": pred_path,
         "summary": model_path,
         "metrics": metrics_path,
+        "metrics_louo": louo_path,
     }
